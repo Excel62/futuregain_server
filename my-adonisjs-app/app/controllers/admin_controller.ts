@@ -1,0 +1,461 @@
+import Admin from '#models/admin'
+import Balance from '#models/balance'
+import Deposit from '#models/deposit'
+import User from '#models/user'
+import type { HttpContext } from '@adonisjs/core/http'
+import hash from '@adonisjs/core/services/hash'
+// import { app } from '@adonisjs/core/services/app';
+import Withdrawal from '#models/withdrawal'
+// import UpgradeAmount from '#models/upgrade_amount'
+
+
+
+export default class AdminController {
+
+    async signUp({ request, response }: HttpContext) {
+        const { fullName, email, password } = request.all()
+
+        try {
+            // Validate input data
+            if (!fullName || !email || !password) {
+                return response.status(400).json({
+                    message: 'Missing required fields',
+                })
+            }
+
+            // Create a new admin record
+            const admin = await Admin.create({
+                fullName,
+                email,
+                password: await hash.make(password), // Hash the password
+            })
+
+            return response.status(201).json({
+                message: 'Admin created successfully',
+                admin,
+            })
+        } catch (error) {
+            return response.status(500).json({
+                message: 'Failed to create admin',
+                errors: error.message,
+            })
+        }
+    }
+
+    async signIn({ request, response }: HttpContext) {
+        const { email, password } = request.all()
+
+        try {
+            // Assuming you have an Admin model to handle admin authentication
+            const adminInstance = await Admin.findByOrFail('email', email)
+            const isValidPassword = await hash.verify(adminInstance.password, password)
+
+            if (!isValidPassword) {
+                return response.status(401).json({
+                    message: 'Invalid credentials',
+                })
+            }
+
+            // Generate access token or session here
+            // const AccessToken = await adminInstance.accessTokens.create(adminInstance, ["*"], {
+            //     expiresIn: '1h'
+            // })
+
+            return response.status(200).json({
+                message: 'Admin signed in successfully',
+                // admin: [adminInstance, AccessToken],
+            })
+        } catch (error) {
+            return response.status(404).json({
+                message: 'Admin not found',
+                errors: error.message,
+            })
+        }
+    }
+
+
+    async fetchAllUsers({ response }: HttpContext) {
+        try {
+            const users = await User.query().preload('balance') // Preload balance data
+            return response.status(200).json({
+                message: " successfully fetched all users",
+                users,
+            })
+        } catch (error) {
+            return response.status(500).json({
+                message: 'Failed to fetch users',
+                errors: error.message,
+            })
+        }
+    }
+    async deleteUser({ response, params }: HttpContext) {
+        const userId = params.id
+
+        try {
+            const user = await User.findOrFail(userId)
+            await user.delete()
+
+            return response.status(200).json({
+                message: 'User deleted successfully',
+            })
+        } catch (error) {
+            return response.status(404).json({
+                message: 'User not found',
+                errors: error.message,
+            })
+        }
+    }
+
+    async fetchAllDeposits({ response }: HttpContext) {
+        try {
+            //    Fetch all deposits from the database and user that deposited
+            const deposits = await Deposit.query().preload('user')
+            return response.status(200).json({
+                message: 'Deposits fetched successfully',
+                deposits,
+            })
+        } catch (error) {
+            return response.status(500).json({
+                message: 'Failed to fetch deposits',
+                errors: error.message,
+
+            })
+        }
+    }
+
+
+    async approveDeposit({ request, response, params }: HttpContext) {
+    const id = params.id
+    const { userId } = request.all()
+
+    try {
+        const deposit = await Deposit.findBy('id', id)
+        const user = await User.findBy('id', userId)
+        
+        if (!deposit) {
+            return response.status(404).json({
+                message: 'Deposit not found',
+            })
+        }
+        
+        if (!user) {
+            return response.status(404).json({
+                message: 'User not found',
+            })
+        }
+
+        // Update deposit status
+        deposit.status = 'completed'
+        await deposit.save()
+
+        // Parse and validate amount - THIS IS THE FIX
+        const depositAmount = Number(deposit.amount)
+        
+        if (isNaN(depositAmount)) {
+            return response.status(400).json({
+                message: 'Invalid deposit amount',
+            })
+        }
+        
+        console.log('Deposit amount:', depositAmount) // Debug log
+        
+        // Handle balance update
+        const alreadyBalance = await Balance.findBy('user_id', userId)
+
+        if (alreadyBalance) {
+            const currentBalance = Number(alreadyBalance.amount) || 0
+            console.log('Current balance:', currentBalance) // Debug log
+            console.log('New balance will be:', currentBalance + depositAmount) // Debug log
+            
+            alreadyBalance.amount = currentBalance + depositAmount
+            await alreadyBalance.save()
+        } else {
+            await Balance.create({
+                userId,
+                amount: depositAmount,
+                currency: deposit.currency,
+            })
+        }
+
+        // Update user active plan
+        user.isPlanActive = true
+        
+        // Map the plan correctly
+        const planMap: Record<string, "First" | "Advanced" | "Pro" | "Golden" | null> = {
+            'FIRST': 'First',
+            'ADVANCED': 'Advanced',
+            'PRO': 'Pro',
+            'GOLDEN': 'Golden'
+        }
+        
+        user.activePlan = planMap[deposit.plan as string] || null
+        
+        console.log('Updating user plan to:', user.activePlan) // Debug log
+        
+        await user.save()
+
+        return response.status(200).json({
+            message: 'Deposit approved and balance updated successfully',
+            user: {
+                isPlanActive: user.isPlanActive,
+                activePlan: user.activePlan
+            }
+        })
+        
+    } catch (error) {
+        console.error('Error approving deposit:', error) // Debug log
+        return response.status(500).json({
+            message: 'Failed to approve deposit',
+            errors: error.message,
+        })
+    }
+}
+
+
+    async rejectDeposit({ response, params }: HttpContext) {
+        const depositId = params.id
+        try {
+            const deposit = await Deposit.findOrFail(depositId)
+            deposit.status = 'rejected' // Update status to rejected
+            await deposit.save()
+
+            return response.status(200).json({
+                message: 'Deposit rejected successfully',
+                deposit,
+            })
+        } catch (error) {
+            return response.status(404).json({
+                message: 'Deposit not found',
+                errors: error.message,
+            })
+        }
+    }
+
+
+    async fetchAllWithdrawals({ response }: HttpContext) {
+        try {
+            const withdrawals = await Withdrawal.query().preload('user') // Preload user data
+            return response.status(200).json({
+                message: 'Withdrawals fetched successfully',
+                withdrawals,
+            })
+        } catch (error) {
+            return response.status(500).json({
+                message: 'Failed to fetch withdrawals',
+                errors: error.message,
+            })
+        }
+    }
+
+
+    async approveWithdrawal({ response, request, params }: HttpContext) {
+        const withdrawalId = params.id
+        const { userId } = request.body()
+        try {
+            const withdrawal = await Withdrawal.findOrFail(withdrawalId)
+            withdrawal.status = 'completed' // Update status to completed
+            await withdrawal.save()
+            // Optionally, update user's balance here
+            const userBalance = await Balance.findByOrFail('userId', userId)
+            if (userBalance) {
+                userBalance.amount -= withdrawal.amount
+                await userBalance.save()
+
+                return response.status(200).json({
+                    message: 'Withdrawal approved and balance updated successfully',
+                })
+            } else {
+                // If no balance exists for the user, create a new balance record
+                // await Balance.create({
+                //     userId,
+                //     amount: -amount,
+                //     currency,
+                // })
+                return response.status(201).json({
+                    message: 'Withdrawal approved',
+                })
+            }
+        } catch (error) {
+            return response.status(404).json({
+                message: 'Withdrawal not found',
+                errors: error.message,
+            })
+        }
+    }
+
+    async rejectWithdrawal({ response, params }: HttpContext) {
+        const withdrawalId = params.id
+
+        try {
+            const withdrawal = await Withdrawal.findOrFail(withdrawalId)
+            withdrawal.status = 'rejected' // Update status to rejected
+            await withdrawal.save()
+
+            return response.status(200).json({
+                message: 'Withdrawal rejected successfully',
+                withdrawal,
+            })
+        } catch (error) {
+            return response.status(404).json({
+                message: 'Withdrawal not found',
+                errors: error.message,
+            })
+        }
+    }
+
+    async subtractUserBalance({ request, response }: HttpContext) {
+        const { userId, amount } = request.all()
+
+        try {
+            // Validate input data
+            if (!userId || !amount) {
+                return response.status(400).json({
+                    message: 'Missing required fields',
+                })
+            }
+
+            // Find the user's balance record
+            const userBalance = await Balance.findBy('userId', userId)
+
+            if (userBalance) {
+                // Update existing balance
+                userBalance.amount -= parseInt(String(amount))
+                await userBalance.save()
+            } else {
+                // Create a new balance record if it doesn't exist
+                await Balance.create({
+                    userId,
+                    amount,
+
+                })
+            }
+
+            return response.status(200).json({
+                message: 'User balance updated successfully',
+            })
+        } catch (error) {
+            return response.status(500).json({
+                message: 'Failed to update user balance',
+                errors: error.message,
+            })
+        }
+    }
+
+    async addUserBalance({ request, response }: HttpContext) {
+        const { userId, amount } = request.all()
+        console.log(userId, amount)
+        try {
+            // Validate input data
+            if (!userId || !amount) {
+                return response.status(400).json({
+                    message: 'Missing required fields',
+                })
+            }
+
+             // Validate amount is a valid number
+        const numericAmount = Number(amount)
+        if (isNaN(numericAmount) || numericAmount <= 0) {
+            return response.status(400).json({
+                message: 'Invalid amount. Must be a positive number',
+            })
+        }
+
+            // Find the user's balance record
+            const userBalance = await Balance.query().where('user_id', userId).first()
+            console.log(userBalance)
+            if (userBalance) {
+                // Update existing balance
+                const currentBalance = Number(userBalance.amount) || 0
+               
+                 userBalance.amount = currentBalance + numericAmount
+                await userBalance.save()
+            
+            } else {
+                Balance.create({
+                    userId,
+                    amount,
+                    currency: "USDT",
+                });
+            };
+
+            return response.status(200).json({
+                message: 'User balance updated successfully',
+            })
+        } catch (error) {
+            return response.status(500).json({
+                message: 'Failed to update user balance',
+                errors: error.message,
+            })
+        }
+    }
+
+    // async getUpgradeAmount({ response }: HttpContext) {
+    //     try {
+    //         const upgradeAmount = await UpgradeAmount.query().first()
+    //         return response.status(200).json({
+    //             message: 'Upgrade amount fetched successfully',
+    //             upgradeAmount: upgradeAmount
+    //         })
+    //     } catch (error) {
+    //         return response.status(500).json({
+    //             message: 'Failed to fetch upgrade amount',
+    //             errors: error.message,
+    //         })
+    //     }
+    // }
+
+    // async updateUpgradeAmount({ request, response }: HttpContext) {
+    //     const { amount } = request.all()
+    //     try {
+    //         const upgradeAmount = await UpgradeAmount.query().first()
+    //         if (upgradeAmount) {
+    //             upgradeAmount.amount = amount
+    //             await upgradeAmount.save()
+
+    //             return response.status(200).json({
+    //                 message: 'Upgrade amount updated successfully',
+    //                 upgradeAmount: upgradeAmount
+    //             })
+    //         }
+    //         await UpgradeAmount.create({
+    //             amount: amount
+    //         })
+    //         return response.status(201).json({
+    //             message: 'Upgrade amount updated successfully',
+    //             upgradeAmount: upgradeAmount
+    //         })
+    //     } catch (error) {
+    //         return response.status(500).json({
+    //             message: 'Failed to update upgrade amount',
+    //             errors: error.message,
+    //         })
+    //     }
+    // }
+    // async updateRequestAmount({ request, response, params }: HttpContext) {
+    //     const { amount } = request.all()
+    //     const id = params.id
+    //     try {
+    //         const user = await User.findBy('id', id)
+    //         if (user) {
+    //             user.requestAmount = amount
+    //             await user.save()
+
+    //             return response.status(200).json({
+    //                 message: 'Request amount updated successfully',
+    //                 user: user
+    //             })
+    //             //    
+    //         } else {
+    //             return response.status(500).json({
+    //                 message: 'Failed to update upgrade amount',
+    //             })
+    //         }
+    //     } catch (error) {
+    //         return response.status(500).json({
+    //             message: 'Failed to update upgrade amount',
+    //             errors: error.message,
+    //         })
+    //     }
+    // }
+
+}

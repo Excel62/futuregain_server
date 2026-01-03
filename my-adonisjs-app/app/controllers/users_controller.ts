@@ -1,0 +1,217 @@
+import User from '#models/user'
+import PasswordResetToken from '#models/password_reset_token';
+import { createUserValidator } from '#validators/user';
+import type { HttpContext } from '@adonisjs/core/http';
+import Balance from '#models/balance';
+import env from '#start/env';
+import mail from '@adonisjs/mail/services/main'
+import Withdrawal from '#models/withdrawal';
+import Deposit from '#models/deposit';
+import MailService from '#services/mail_service'
+
+
+
+
+export default class UsersController {
+
+    private mailService = new MailService()
+    
+    async signUp({ request, response }: HttpContext) {
+        // const { fullName, email, password } = request.all()
+
+        try {
+            const isExistingUser = await User.findBy('email', request.input('email'))
+            const isUserNameTaken = await User.findBy('user_name', request.input('user_name')) 
+            if (isExistingUser) {
+                return response.status(409).json({
+                    message: 'User with this email already exists',
+                })
+            }
+            if (isUserNameTaken) {
+                return response.status(409).json({
+                    message: 'User with this username already exists',
+                })
+            }
+            const validatedData = await request.validateUsing(createUserValidator)
+            const user = await User.create(validatedData)
+
+           
+
+          try{
+            //   mail.send((message) => {
+            //     message
+            //         .to(user.email)
+            //         .from(env.get('SMTP_USERNAME'))
+            //         .subject('Welcome to Kryptex')
+            //         .htmlView('welcome', {
+            //             user: user.fullName,
+            //         })
+            // })
+
+            if(user.fullName) {
+              await this.mailService.sendWelcomeEmail(user.email, user.fullName)
+            }
+          }catch(error){
+            console.log(error)
+          }
+
+            return response.status(201).json({
+                message: 'User created successfully',
+                user: user,
+            })
+        } catch (error) {
+            console.log(error)
+            return response.status(501).json({
+                message: 'Validation failed',
+                errors: error.messages,
+            })
+        }
+
+    }
+
+    async signIn({ request, response}: HttpContext) {
+
+        const { user_name, password } = request.all()
+
+        try {
+    
+            const userInstance = await User.query().where('user_name', user_name).firstOrFail()
+            const isValidPassword = await userInstance.verifyPassword(password)
+            if (!isValidPassword) {
+                return response.status(401).json({
+                    message: 'Invalid credentials',
+                })
+            }
+
+            // Generate access token or session here
+            const AcessToken = await User.accessTokens.create(userInstance, ["*"], {
+                expiresIn: '1h'
+            })
+
+            return response.status(200).json({
+                message: 'User signed in successfully',
+                user: [userInstance, AcessToken],
+            })
+        } catch (error) {
+            return response.status(404).json({
+                message: 'User not found',
+                errors: error.message,
+            })
+        }
+    }
+
+    async getUserInsatnce({response, auth}: HttpContext){
+        const isAuthenticated = await auth.check()
+
+        if(isAuthenticated && auth.user){
+            const userInstance = auth.user
+
+            // getting User balance using the id
+            const userBalance = await Balance.query().where('userId', userInstance.id).first()
+            const withdrawals = await Withdrawal.query().where('userId', userInstance.id)
+            const deposits = await Deposit.query().where('userId', userInstance.id)
+            let sumWithdraws = 0
+            let sumDeposits = 0
+            console.log(userInstance)
+            if(withdrawals.length > 0){
+                for (let index = 0; index < withdrawals.length; index++) {
+                    const element = withdrawals[index];
+                    sumWithdraws += Number(element.amount)
+                }
+            }
+
+            
+            if(deposits.length > 0){
+                for (let index = 0; index < deposits.length; index++) {
+                    const element = deposits[index];
+                    sumDeposits += Number(element.amount)
+                }
+            }
+            
+            return response.status(200).json({
+                user: userInstance,
+                balance: userBalance? userBalance.amount : 0.00,
+                sumWithdrawal : sumWithdraws,
+                sumDeposits : sumDeposits
+            })
+        }else{
+            return response.status(404).json({
+                messages: false
+            })
+        }
+    }
+
+    async generate_reset_token({ request, response }: HttpContext) {
+        const { email } = request.all()
+
+        try {
+            const userInstance = await User.findByOrFail('email', email)
+
+            // Check if a token already exists for this user
+            const existingToken = await PasswordResetToken.findBy('id', userInstance.id)
+            if (existingToken) {
+                existingToken.token = + Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15)
+                await existingToken.save()
+                // Optionally, send an email with the new token
+                await mail.send((message) => {
+                    message
+                        .to(userInstance.email)
+                        .from(env.get('SMTP_USERNAME'))
+                        .subject('Password Reset Token')
+                        .htmlView('resetpassword', {
+                            token: existingToken.token,
+                            user: userInstance.fullName,
+                        })
+                })
+            } else {
+                const newToken = await PasswordResetToken.create({
+                    id: userInstance.id,
+                    token: + Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15),
+                    email: userInstance.email,
+                })
+
+                return response.status(201).json({
+                    message: 'Password reset token generated successfully',
+                    token: newToken.token
+                })
+            }
+            // Generate a unique token for password reset
+
+        } catch (error) {
+            console.log(error)
+            return response.status(404).json({
+                // message: 'User not found',
+                errors: error.message,
+            
+            })
+        }
+    }
+
+    async resetPassword({ request, response }: HttpContext) {
+        const {token, newPassword} = request.all()
+        try {
+            const resetToken = await PasswordResetToken.findByOrFail('token', token)
+
+            // Find the user associated with the token
+            const userInstance = await User.findOrFail(resetToken.id)
+
+            // Update the user's password
+            userInstance.password = newPassword
+            await userInstance.save()
+
+            // Optionally, delete the token after use
+            await resetToken.delete()
+
+            return response.status(200).json({
+                message: 'Password reset successfully',
+                user: userInstance,
+            })
+        } catch (error) {
+            return response.status(404).json({
+                message: 'Invalid token or user not found',
+                errors: error.message,
+            })
+        }
+    }
+
+}
